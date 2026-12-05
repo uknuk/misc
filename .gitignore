@@ -1,4 +1,7 @@
 **/bin
 **/obj
 **/node_modules
+.idea/
+__pycache__/
+vscode-custom.css
 
