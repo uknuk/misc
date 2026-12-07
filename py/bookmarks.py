@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 
 from os import path, environ
 from PyPDF2 import PdfReader, PdfWriter
@@ -9,6 +9,7 @@ import argparse
 import re
 import roman
 import pdfplumber
+from collections import Counter
 
 ROOT = path.join(environ['HOME'], 'docs')
 
@@ -105,16 +106,70 @@ def detect_toc_pattern(pdf_path, page_pattern, max_pages=50):
     
     return best_pattern[0]
 
+def split_seq(lines):
+    numbers = [l for l in lines if re.fullmatch(r'\d+', l.strip())]
+    texts = [l for l in lines if l.strip() and not re.fullmatch(r'\d+', l.strip())]
+    return numbers, texts
+
+
+def is_seq(numbers, texts):
+    return len(numbers) > 0 and abs(len(numbers) - len(texts)) <= 2
+
+
+def detect_offset(pdf_path, lines, max_offset=60, samples=10):
+    """Find (physical page - printed page) by locating entry titles at the top of later pages."""
+    numbers, texts = split_seq(lines)
+    if is_seq(numbers, texts):
+        pairs = [(t.strip(), int(n)) for t, n in zip(texts, numbers)]
+    else:
+        pairs = []
+        for line in lines:
+            *head, tail = line.split() or ['', '']
+            if tail.isdigit():
+                pairs.append((' '.join(w for w in head if w != '.'), int(tail)))
+    pairs = [(t, p) for t, p in pairs if len(t) >= 4 and p > 0][:samples]
+
+    def norm(s):
+        return re.sub(r'\W+', ' ', s.lower()).strip()
+
+    votes = Counter()
+    heads = {}
+    with pdfplumber.open(pdf_path) as pdf:
+        def head(index):
+            if index not in heads:
+                page_lines = (pdf.pages[index].extract_text() or '').split('\n')
+                toc_like = sum(bool(re.match(TOC_PATTERNS['mixed'], l.strip())) for l in page_lines)
+                # Contents pages repeat every title, so they must not count as the chapter page.
+                heads[index] = None if toc_like > len(page_lines) / 2 else norm(' '.join(page_lines[:5]))
+            return heads[index]
+
+        for title, printed in pairs:
+            candidates = [norm(title)]
+            bare = norm(re.sub(r'^\S*\d\S*\s+', '', title))
+            if len(bare) >= 4:
+                candidates.append(bare)
+            for phys in range(printed, min(printed + max_offset, len(pdf.pages)) + 1):
+                text = head(phys - 1)
+                if text and any(c in text for c in candidates):
+                    votes[phys - printed] += 1
+                    break
+
+    if not votes or votes.most_common(1)[0][1] < 2:
+        sys.exit('Could not detect the page offset, pass it explicitly')
+    offset, count = votes.most_common(1)[0]
+    print(f"Detected offset {offset} ({count} of {len(pairs)} entries agree)")
+    return offset
+
+
 def add(writer, lines, args):
     """Universal smart hierarchical bookmarks - auto-detects format and handles all cases"""
     
     # Auto-detect seq format (separate lines for titles and pages)
     # Check if we have alternating text/number lines or separate title/page sections
-    numbers_only = [l for l in lines if re.fullmatch(r'\d+', l.strip())]
-    text_only = [l for l in lines if l.strip() and not re.fullmatch(r'\d+', l.strip())]
+    numbers_only, text_only = split_seq(lines)
     
     # If we have roughly equal numbers of pure-number lines and text lines, it's seq format
-    if len(numbers_only) > 0 and abs(len(numbers_only) - len(text_only)) <= 2:
+    if is_seq(numbers_only, text_only):
         print(f"Detected seq format: {len(text_only)} titles, {len(numbers_only)} pages")
         # Process as seq format
         for num, title in enumerate(text_only):
@@ -317,10 +372,17 @@ def main(args):
         save_toc(pdf_path, txt_path, args.toc_pattern, args.page_pattern)
         return
     
-    with open(path.join(ROOT, "in", args.input + '.txt')) as f:
+    pdf_file = args.input + '.pdf'
+    txt_path = path.join(ROOT, "in", args.input + '.txt')
+    if not path.exists(txt_path):
+        save_toc(path.join(ROOT, "in", pdf_file), txt_path, args.toc_pattern, args.page_pattern)
+
+    with open(txt_path) as f:
         lines = [l.rstrip() for l in f.readlines()]
 
-    pdf_file = args.input + '.pdf'
+    if args.offset is None:
+        args.offset = detect_offset(path.join(ROOT, "in", pdf_file), lines)
+
     writer = PdfWriter()
     
     # Load original PDF and add all pages
@@ -351,7 +413,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('input')
     parser.add_argument('action', choices=['extract', 'add'])
-    parser.add_argument('offset', type=int, nargs='?', default=0)
+    parser.add_argument('offset', type=int, nargs='?', default=None,
+                        help='physical page minus printed page (default: detect automatically)')
     parser.add_argument('-r', '--roman_offset', type=int, default=0)
     parser.add_argument('--toc-pattern', type=str, default='auto',
                         choices=['auto'] + list(TOC_PATTERNS.keys()),
